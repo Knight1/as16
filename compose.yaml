@@ -1,0 +1,8 @@
+services:
+  as16:
+    build: .
+    image: as16
+    command: ["-interval", "1h"]
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
