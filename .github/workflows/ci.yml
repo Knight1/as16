@@ -24,5 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t as16 .
-      - run: docker run --rm as16 -h
+      - run: docker compose build
+      # Uses the hardening options from compose.yaml.
+      - run: docker compose run --rm as16 -h

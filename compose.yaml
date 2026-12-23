@@ -3,6 +3,23 @@ services:
     build: .
     image: as16
     command: ["-interval", "1h"]
+    user: "1000:1000"
     volumes:
       - ./data:/data
     restart: unless-stopped
+    # Only /data is writable.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # A check needs about 220 MiB.
+    mem_limit: 512m
+    memswap_limit: 512m
+    environment:
+      GOMEMLIMIT: 400MiB
+    cpus: 1
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
