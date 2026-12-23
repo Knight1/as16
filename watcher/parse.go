@@ -2,17 +2,35 @@ package watcher
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
-const maxASN = 65535
+const (
+	maxASN       = 65535
+	maxText      = 256       // characters kept of a name
+	maxTransfers = 1_000_000 // transferred AS numbers, 7264 in December 2026
+)
+
+// maxUnpacked limits decompression. The largest dump unpacked to 79 MiB in
+// December 2026.
+var maxUnpacked int64 = 512 << 20
+
+var orgHandle = regexp.MustCompile(`^ORG-[A-Z0-9-]{1,40}$`)
 
 // Record is one 16-bit AS number as listed in the delegated-extended file.
 type Record struct {
@@ -22,6 +40,10 @@ type Record struct {
 }
 
 func (r Record) held() bool { return r.Status == "allocated" || r.Status == "assigned" }
+
+func validStatus(s string) bool {
+	return slices.Contains([]string{"allocated", "assigned", "available", "reserved"}, s)
+}
 
 // Holder describes who holds an AS number.
 type Holder struct {
@@ -36,23 +58,27 @@ type Snapshot struct {
 	Records map[int]Record
 }
 
+// loadFile parses a cached source file. A file that cannot be parsed is
+// removed. Otherwise the server would keep answering "not modified" and the
+// damaged copy would stay.
 func loadFile[T any](path string, zipped bool, parse func(io.Reader) (T, error)) (T, error) {
 	var zero T
 	f, err := os.Open(path)
 	if err != nil {
 		return zero, err
 	}
-	defer f.Close()
-	var r io.Reader = f
+	var v T
 	if zipped {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return zero, fmt.Errorf("%s: %w", path, err)
+		var gz *gzip.Reader
+		if gz, err = gzip.NewReader(f); err == nil {
+			v, err = parse(http.MaxBytesReader(nil, gz, maxUnpacked))
 		}
-		r = gz
+	} else {
+		v, err = parse(f)
 	}
-	v, err := parse(r)
+	f.Close()
 	if err != nil {
+		os.Remove(path)
 		return zero, fmt.Errorf("%s: %w", path, err)
 	}
 	return v, nil
@@ -72,17 +98,26 @@ func loadSnapshot(files sourceFiles) (Snapshot, error) {
 	if err != nil {
 		return snap, err
 	}
-	if len(autnums) == 0 || len(orgs) == 0 {
-		return snap, fmt.Errorf("database dump contains no objects")
-	}
+	held, named := 0, 0
 	for asn, rec := range snap.Records {
-		if a, ok := autnums[asn]; ok && rec.held() {
+		if !rec.held() {
+			continue
+		}
+		held++
+		if a, ok := autnums[asn]; ok {
 			rec.Holder.Org = a.org
 			rec.Holder.Name = orgs[a.org]
+			if rec.Holder.Name != "" {
+				named++
+			}
 			if rec.Holder.Name == "" {
 				rec.Holder.Name = a.name
 			}
 		}
+	}
+	// Normally about 95% have an organisation.
+	if named < held/2 || named == 0 {
+		return snap, fmt.Errorf("database dumps incomplete: %d of %d holders found", named, held)
 	}
 	return snap, nil
 }
@@ -91,7 +126,7 @@ func loadSnapshot(files sourceFiles) (Snapshot, error) {
 // against the summary line so that a damaged file cannot cause false events.
 func parseStats(r io.Reader) (Snapshot, error) {
 	snap := Snapshot{Records: map[int]Record{}}
-	want, got := -1, 0
+	var want, got uint64
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
@@ -102,7 +137,7 @@ func parseStats(r io.Reader) (Snapshot, error) {
 		if snap.Date == "" {
 			// version|registry|serial|records|startdate|enddate|UTCoffset
 			if len(f) < 7 || f[1] != "ripencc" || isoDate(f[5]) == "" {
-				return snap, fmt.Errorf("bad header %q", line)
+				return snap, fmt.Errorf("bad header %.100q", line)
 			}
 			snap.Date = isoDate(f[5])
 			continue
@@ -111,27 +146,32 @@ func parseStats(r io.Reader) (Snapshot, error) {
 			continue
 		}
 		if f[5] == "summary" {
-			n, err := strconv.Atoi(f[4])
+			n, err := strconv.ParseUint(f[4], 10, 32)
 			if err != nil {
-				return snap, fmt.Errorf("bad summary %q", line)
+				return snap, fmt.Errorf("bad summary %.100q", line)
 			}
 			want = n
 			continue
 		}
 		got++
-		if len(f) < 7 {
-			return snap, fmt.Errorf("bad record %q", line)
+		if len(f) < 7 || !validStatus(f[6]) {
+			return snap, fmt.Errorf("bad record %.100q", line)
 		}
-		start, err1 := strconv.Atoi(f[3])
-		count, err2 := strconv.Atoi(f[4])
-		if err1 != nil || err2 != nil {
-			return snap, fmt.Errorf("bad record %q", line)
+		// Both fit in 32 bits, so the 64-bit sum cannot overflow.
+		start, err1 := strconv.ParseUint(f[3], 10, 32)
+		count, err2 := strconv.ParseUint(f[4], 10, 32)
+		if err1 != nil || err2 != nil || start == 0 || count == 0 || start+count-1 > math.MaxUint32 {
+			return snap, fmt.Errorf("bad record %.100q", line)
 		}
-		for asn := start; asn < start+count && asn <= maxASN; asn++ {
+		for n := start; n < start+count && n <= maxASN; n++ {
+			asn := int(n)
+			if _, dup := snap.Records[asn]; dup {
+				return snap, fmt.Errorf("AS%d is listed twice", asn)
+			}
 			rec := Record{Status: f[6]}
 			if rec.held() {
 				rec.Registered = isoDate(f[5])
-				rec.Holder = &Holder{Country: f[1]}
+				rec.Holder = &Holder{Country: country(f[1])}
 			}
 			snap.Records[asn] = rec
 		}
@@ -145,9 +185,42 @@ func parseStats(r io.Reader) (Snapshot, error) {
 	return snap, nil
 }
 
+// clean makes text from outside safe to show: it drops control and invisible
+// formatting characters and limits the length.
+func clean(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == utf8.RuneError || unicode.In(r, unicode.C, unicode.Zl, unicode.Zp) {
+			return -1
+		}
+		return r
+	}, s)
+	if r := []rune(s); len(r) > maxText {
+		s = string(r[:maxText])
+	}
+	return strings.TrimSpace(s)
+}
+
+// country returns s if it looks like a country code, otherwise nothing.
+func country(s string) string {
+	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
+	}
+	return s
+}
+
+// org returns the handle in upper case, or nothing if it is malformed.
+func org(s string) string {
+	s = strings.ToUpper(s)
+	if !orgHandle.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+// isoDate returns nothing for invalid dates and placeholders like 00010101.
 func isoDate(s string) string {
 	t, err := time.Parse("20060102", s)
-	if err != nil {
+	if err != nil || t.Year() < 1970 {
 		return ""
 	}
 	return t.Format(time.DateOnly)
@@ -158,9 +231,9 @@ type autnum struct{ name, org string }
 func parseAutnums(r io.Reader) (map[int]autnum, error) {
 	out := map[int]autnum{}
 	err := eachObject(r, func(o map[string]string) {
-		asn, err := strconv.Atoi(strings.TrimPrefix(strings.ToUpper(o["aut-num"]), "AS"))
-		if err == nil && asn <= maxASN {
-			out[asn] = autnum{name: o["as-name"], org: strings.ToUpper(o["org"])}
+		asn, err := strconv.ParseUint(strings.TrimPrefix(strings.ToUpper(o["aut-num"]), "AS"), 10, 16)
+		if err == nil {
+			out[int(asn)] = autnum{name: clean(o["as-name"]), org: org(o["org"])}
 		}
 	})
 	return out, err
@@ -169,15 +242,15 @@ func parseAutnums(r io.Reader) (map[int]autnum, error) {
 func parseOrgs(r io.Reader) (map[string]string, error) {
 	out := map[string]string{}
 	err := eachObject(r, func(o map[string]string) {
-		if h := o["organisation"]; h != "" {
-			out[strings.ToUpper(h)] = o["org-name"]
+		if h := org(o["organisation"]); h != "" {
+			out[h] = clean(o["org-name"])
 		}
 	})
 	return out, err
 }
 
-// eachObject calls fn with the first value of each attribute of every RPSL
-// object. The dumps are Latin-1 encoded.
+// eachObject calls fn with the first value of each attribute we need, for
+// every RPSL object. The dumps are Latin-1 encoded.
 func eachObject(r io.Reader, fn func(map[string]string)) error {
 	obj := map[string]string{}
 	flush := func() {
@@ -194,16 +267,14 @@ func eachObject(r io.Reader, fn func(map[string]string)) error {
 			flush()
 			continue
 		}
-		if strings.IndexByte("#% \t+", line[0]) >= 0 {
-			continue // comment or continuation line
-		}
-		key, val, ok := strings.Cut(latin1(line), ":")
-		if !ok {
-			continue
-		}
-		if _, seen := obj[key]; !seen {
-			val, _, _ = strings.Cut(val, "#")
-			obj[key] = strings.TrimSpace(val)
+		// Comments and continuation lines never match one of the names.
+		name, val, _ := bytes.Cut(line, []byte(":"))
+		switch key := string(name); key {
+		case "aut-num", "as-name", "org", "organisation", "org-name":
+			if _, seen := obj[key]; !seen {
+				val, _, _ = bytes.Cut(val, []byte("#"))
+				obj[key] = strings.TrimSpace(latin1(val))
+			}
 		}
 	}
 	flush()
@@ -220,7 +291,7 @@ func latin1(b []byte) string {
 
 // parseTransfers turns the RIPE NCC transfer log into events.
 func parseTransfers(r io.Reader) ([]Event, error) {
-	type org struct {
+	type party struct {
 		Name    string `json:"name"`
 		Country string `json:"country_code"`
 	}
@@ -229,16 +300,20 @@ func parseTransfers(r io.Reader) ([]Event, error) {
 			Date string `json:"transfer_date"`
 			Type string `json:"type"`
 			ASNs struct {
-				Set []struct{ Start, End int } `json:"transfer_set"`
+				Set []struct{ Start, End uint32 } `json:"transfer_set"`
 			} `json:"asns"`
-			From    org    `json:"source_organization"`
-			To      org    `json:"recipient_organization"`
+			From    party  `json:"source_organization"`
+			To      party  `json:"recipient_organization"`
 			FromRIR string `json:"source_rir"`
 			ToRIR   string `json:"recipient_rir"`
 		} `json:"transfers"`
 	}
-	if err := json.NewDecoder(r).Decode(&doc); err != nil {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(&doc); err != nil {
 		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected data after the transfer log")
 	}
 	if len(doc.Transfers) == 0 {
 		return nil, fmt.Errorf("transfer log is empty")
@@ -249,19 +324,25 @@ func parseTransfers(r io.Reader) ([]Event, error) {
 			continue
 		}
 		date, err := time.Parse(time.RFC3339, t.Date)
-		if err != nil {
-			return nil, err
+		if err != nil || date.Year() < 1970 {
+			return nil, fmt.Errorf("bad transfer date %.100q", t.Date)
 		}
 		for _, s := range t.ASNs.Set {
+			if s.Start == 0 || s.End < s.Start {
+				return nil, fmt.Errorf("bad AS number range %d-%d", s.Start, s.End)
+			}
 			for asn := s.Start; asn <= s.End && asn <= maxASN; asn++ {
+				if len(out) >= maxTransfers {
+					return nil, errors.New("too many transfers")
+				}
 				e := Event{
-					ASN: asn, Date: date.Format(time.DateOnly), Type: Transferred,
-					From:   &Holder{Name: t.From.Name, Country: t.From.Country},
-					To:     &Holder{Name: t.To.Name, Country: t.To.Country},
-					Reason: strings.ToLower(t.Type),
+					ASN: int(asn), Date: date.Format(time.DateOnly), Type: Transferred,
+					From:   &Holder{Name: clean(t.From.Name), Country: country(t.From.Country)},
+					To:     &Holder{Name: clean(t.To.Name), Country: country(t.To.Country)},
+					Reason: strings.ToLower(clean(t.Type)),
 				}
 				if t.FromRIR != t.ToRIR {
-					e.FromRIR, e.ToRIR = t.FromRIR, t.ToRIR
+					e.FromRIR, e.ToRIR = clean(t.FromRIR), clean(t.ToRIR)
 				}
 				out = append(out, e)
 			}

@@ -275,6 +275,7 @@ func TestRunExitCodes(t *testing.T) {
 		{context.Background(), []string{"-h"}, 0},
 		{context.Background(), []string{"-nope"}, 2},
 		{context.Background(), []string{"-interval", "1s"}, 2},
+		{context.Background(), []string{"once"}, 2},
 		{context.Background(), []string{"-once", "-data", t.TempDir()}, 1},
 		{canceled, []string{"-data", t.TempDir()}, 0},
 	} {
@@ -399,7 +400,7 @@ func TestUpdateErrors(t *testing.T) {
 		}
 	}
 	// A directory in place of the file cannot be read or written.
-	for _, name := range []string{"state.json", "state.json.tmp", "events.json.tmp", "free.json.tmp"} {
+	for _, name := range []string{"state.json", "free.json", "state.json.tmp", "events.json.tmp", "free.json.tmp"} {
 		dir := t.TempDir()
 		os.Mkdir(filepath.Join(dir, name), 0o755)
 		if err := update(dir, snap, nil); err == nil {

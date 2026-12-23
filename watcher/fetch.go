@@ -22,9 +22,32 @@ const (
 // Variables so that tests can replace them.
 var (
 	baseURL    = "https://ftp.ripe.net"
-	httpClient = &http.Client{Timeout: 10 * time.Minute}
+	httpClient = newClient()
 	retryDelay = 5 * time.Second
+	now        = time.Now
+
+	// The largest source file was 33 MiB in December 2026.
+	maxDownload int64 = 100 << 20
 )
+
+func newClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = time.Minute
+	tr.MaxResponseHeaderBytes = 64 << 10
+	tr.DisableCompression = true // store files exactly as sent
+	return &http.Client{Transport: tr, Timeout: 10 * time.Minute, CheckRedirect: checkRedirect}
+}
+
+// checkRedirect keeps requests on the original host and protocol.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if first := via[0].URL; req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+		return fmt.Errorf("refusing redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+	}
+	if len(via) > 3 {
+		return errors.New("too many redirects")
+	}
+	return nil
+}
 
 type sourceFiles struct {
 	stats, transfers, autnum, org string
@@ -91,11 +114,14 @@ func fetchOnce(ctx context.Context, url, path string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotModified {
+	if resp.StatusCode == http.StatusNotModified && req.Header.Get("If-Modified-Since") != "" {
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status %s", resp.Status)
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxDownload {
+		return fmt.Errorf("file too large: %d bytes", resp.ContentLength)
 	}
 
 	tmp := path + ".tmp"
@@ -103,9 +129,14 @@ func fetchOnce(ctx context.Context, url, path string) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, resp.Body)
-	err = errors.Join(err, out.Close())
-	if t, terr := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil && terr == nil {
+	n, err := io.Copy(out, http.MaxBytesReader(nil, resp.Body, maxDownload))
+	if err == nil && n == 0 {
+		err = errors.New("empty file")
+	}
+	err = errors.Join(err, out.Sync(), out.Close())
+	// A modification time in the future would hide later updates.
+	t, terr := http.ParseTime(resp.Header.Get("Last-Modified"))
+	if err == nil && terr == nil && t.Before(now()) {
 		err = os.Chtimes(tmp, t, t)
 	}
 	if err != nil {

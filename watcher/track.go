@@ -215,21 +215,91 @@ func day(s string) time.Time {
 	return t
 }
 
+// plausible rejects snapshots that would cause a flood of false events or, with
+// a date in the future, block all later snapshots.
+func plausible(st State, snap Snapshot) error {
+	if snap.Date < st.Date {
+		return fmt.Errorf("snapshot %s is older than state %s", snap.Date, st.Date)
+	}
+	if day(snap.Date).After(now().Add(48 * time.Hour)) {
+		return fmt.Errorf("snapshot date %s is in the future", snap.Date)
+	}
+	if len(st.ASNs) == 0 {
+		return nil
+	}
+	before, after := 0, 0
+	for _, e := range st.ASNs {
+		if e.held() {
+			before++
+		}
+	}
+	for _, r := range snap.Records {
+		if r.held() {
+			after++
+		}
+	}
+	// About 1000 of 25750 AS numbers change in a whole year.
+	limit := max(100, len(st.ASNs)/10)
+	if d := len(snap.Records) - len(st.ASNs); d > limit || d < -limit {
+		return fmt.Errorf("implausible snapshot: %d AS numbers listed, %d before; if this is right, remove state.json", len(snap.Records), len(st.ASNs))
+	}
+	if d := after - before; d > limit || d < -limit {
+		return fmt.Errorf("implausible snapshot: %d AS numbers held, %d before; if this is right, remove state.json", after, before)
+	}
+	return nil
+}
+
+// loadState returns an empty state if the file does not exist yet.
+func loadState(path string) (State, error) {
+	var st State
+	if err := readJSON(path, &st); errors.Is(err, fs.ErrNotExist) {
+		return State{}, nil
+	} else if err != nil {
+		return State{}, err
+	}
+	if day(st.Date).IsZero() || len(st.ASNs) == 0 {
+		return State{}, fmt.Errorf("%s: no usable state", path)
+	}
+	for asn, e := range st.ASNs {
+		if asn < 1 || asn > maxASN || !validStatus(e.Status) || e.held() && e.Holder == nil {
+			return State{}, fmt.Errorf("%s: bad entry for AS%d", path, asn)
+		}
+	}
+	return st, nil
+}
+
+// loadEvents returns no events if the file does not exist yet.
+func loadEvents(path string) ([]Event, error) {
+	var events []Event
+	if err := readJSON(path, &events); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	for i, e := range events {
+		if e.ASN < 1 || e.ASN > maxASN || day(e.Date).IsZero() ||
+			e.Type == Transferred && (e.From == nil || e.To == nil) {
+			return nil, fmt.Errorf("%s: bad event number %d", path, i+1)
+		}
+	}
+	return events, nil
+}
+
 // update brings the files in dir up to date with snap and the transfer log.
 func update(dir string, snap Snapshot, transfers []Event) error {
 	statePath := filepath.Join(dir, "state.json")
 	eventsPath := filepath.Join(dir, "events.json")
 
-	var st State
-	if err := readJSON(statePath, &st); err != nil {
+	st, err := loadState(statePath)
+	if err != nil {
 		return err
 	}
-	var history []Event
-	if err := readJSON(eventsPath, &history); err != nil {
+	history, err := loadEvents(eventsPath)
+	if err != nil {
 		return err
 	}
-	if snap.Date < st.Date {
-		return fmt.Errorf("snapshot %s is older than state %s", snap.Date, st.Date)
+	if err := plausible(st, snap); err != nil {
+		return err
 	}
 
 	found := diff(&st, snap)
@@ -291,12 +361,8 @@ func label(h *Holder) string {
 	return fmt.Sprintf("%+q (%s)", h.Name, h.Org)
 }
 
-// readJSON leaves v untouched if the file does not exist yet.
 func readJSON(path string, v any) error {
 	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -306,17 +372,28 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
-// writeJSON writes pure ASCII JSON and replaces the file atomically.
+// writeJSON writes pure ASCII JSON and replaces the file atomically. The
+// encoder also escapes <, > and &, so names cannot inject HTML.
 func writeJSON(path string, v any) error {
 	b, err := json.MarshalIndent(v, "", " ")
 	if err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(escape(b), '\n'), 0o644); err != nil {
+	f, err := os.Create(tmp)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.Write(append(escape(b), '\n'))
+	// Without the sync a power loss could leave an empty file after the rename.
+	err = errors.Join(err, f.Sync(), f.Close())
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // escape replaces non-ASCII characters, which only occur inside JSON strings.

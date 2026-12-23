@@ -23,6 +23,10 @@ func Run(ctx context.Context, args []string, stderr io.Writer) int {
 	} else if err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		log.Printf("unexpected argument %q", fs.Arg(0))
+		return 2
+	}
 	if *interval < time.Minute {
 		log.Print("interval must be at least 1m")
 		return 2

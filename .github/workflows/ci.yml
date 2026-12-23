@@ -18,7 +18,19 @@ jobs:
           go-version: stable
           check-latest: true
           cache: false
-      - run: sh ./check.sh
+      - name: go fmt
+        run: |
+          gofmt -d .
+          test -z "$(gofmt -l .)"
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -coverprofile=cover.out ./...
+      - name: 100% coverage
+        run: |
+          awk 'NR > 1 && $NF == 0 { print "not covered: " $1; bad = 1 } END { exit bad }' cover.out
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   docker:
     runs-on: ubuntu-latest
