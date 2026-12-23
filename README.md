@@ -36,13 +36,3 @@ example from a scheduled CI job.
 The first run only sets the baseline and imports the transfer log. Previous
 holders are therefore known only for numbers freed after that. Dates have a
 resolution of one day, because the sources are published daily.
-
-## Development
-
-`./check.sh` runs go fmt, go vet, go test and govulncheck, and fails if test
-coverage is below 100%. CI runs the same script and builds the Docker image.
-
-## Sources
-
-All from ftp.ripe.net: the delegated-extended statistics, the transfer log and
-the aut-num and organisation dumps of the RIPE Database.
