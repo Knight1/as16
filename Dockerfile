@@ -1,6 +1,7 @@
 FROM golang:1.27-alpine AS build
 WORKDIR /src
-COPY go.mod *.go ./
+COPY go.mod main.go main_test.go ./
+COPY watcher ./watcher
 RUN go vet ./... && go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /as16 .
 
 FROM alpine:3

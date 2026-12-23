@@ -30,11 +30,17 @@ example from a scheduled CI job.
 | `assigned` | given out, previous holder not known |
 | `transferred` | listed in the RIPE NCC transfer log (since 2015) |
 | `holder_changed` | new organisation without a logged transfer |
+| `org_changed` | same holder, moved to another of its organisation records |
 | `entered_region` / `left_region` | added to / removed from the RIPE NCC list |
 
 The first run only sets the baseline and imports the transfer log. Previous
 holders are therefore known only for numbers freed after that. Dates have a
 resolution of one day, because the sources are published daily.
+
+## Development
+
+`./check.sh` runs go fmt, go vet, go test and govulncheck, and fails if test
+coverage is below 100%. CI runs the same script and builds the Docker image.
 
 ## Sources
 
